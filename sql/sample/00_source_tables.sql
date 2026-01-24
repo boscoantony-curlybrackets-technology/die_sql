@@ -1,0 +1,1 @@
+-- See src/die/sample.py for canonical DDL.

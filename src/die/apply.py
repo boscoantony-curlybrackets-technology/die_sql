@@ -12,7 +12,11 @@ This module provides a single implementation that supports both styles.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Union, Any
+from typing import Any, Iterable, Optional, Sequence, Union
+
+from die.debug import log_sql
+from die.debug import mask_dsn
+from die.debug import step
 
 
 def _read_sql(path: Union[str, Path]) -> str:
@@ -137,7 +141,10 @@ def apply_sql(conn: Any, sql: str) -> None:
 
 
 def apply_sql_file(conn: Any, path: Union[str, Path]) -> None:
-    apply_sql(conn, _read_sql(path))
+    sql_text = _read_sql(path)
+    # Optional: in debug mode, this will log the SQL (or at least the size).
+    log_sql(sql_text, source=str(path))
+    apply_sql(conn, sql_text)
 
 
 def _iter_sql_paths(
@@ -211,36 +218,45 @@ def apply_migrations(
     if legacy_dir is not None and migrations_dir is None and paths is None:
         migrations_dir = legacy_dir
 
-    sql_paths = _iter_sql_paths(paths=paths, migrations_dir=migrations_dir)
+    # Materialize so we can log a stable plan in debug mode.
+    sql_paths = list(_iter_sql_paths(paths=paths, migrations_dir=migrations_dir))
 
     # --- Execute ---
-    if conn is not None:
-        for p in sql_paths:
-            apply_sql_file(conn, p)
-        # Commit once at the end (works for psycopg/psycopg2)
-        if hasattr(conn, "commit"):
-            conn.commit()
-        return
-
-    if not dsn:
-        raise ValueError("apply_migrations requires a DSN when no connection is provided")
-
-    cm = _connect(dsn)
-    # die.db.connect returns a contextmanager; psycopg.connect returns a connection
-    if hasattr(cm, "__enter__"):
-        with cm as c:
+    with step(
+        "apply_migrations",
+        dsn=mask_dsn(dsn) if dsn else "<connection>",
+        count=len(sql_paths),
+    ):
+        if conn is not None:
             for p in sql_paths:
-                apply_sql_file(c, p)
-            if hasattr(c, "commit"):
-                c.commit()
-    else:
-        # Best-effort (should be rare)
-        c = cm
-        try:
-            for p in sql_paths:
-                apply_sql_file(c, p)
-            if hasattr(c, "commit"):
-                c.commit()
-        finally:
-            if hasattr(c, "close"):
-                c.close()
+                with step("apply_sql_file", path=str(p)):
+                    apply_sql_file(conn, p)
+            # Commit once at the end (works for psycopg/psycopg2)
+            if hasattr(conn, "commit"):
+                conn.commit()
+            return
+
+        if not dsn:
+            raise ValueError("apply_migrations requires a DSN when no connection is provided")
+
+        cm = _connect(dsn)
+        # die.db.connect returns a contextmanager; psycopg.connect returns a connection
+        if hasattr(cm, "__enter__"):
+            with cm as c:
+                for p in sql_paths:
+                    with step("apply_sql_file", path=str(p)):
+                        apply_sql_file(c, p)
+                if hasattr(c, "commit"):
+                    c.commit()
+        else:
+            # Best-effort (should be rare)
+            c = cm
+            try:
+                for p in sql_paths:
+                    with step("apply_sql_file", path=str(p)):
+                        apply_sql_file(c, p)
+                if hasattr(c, "commit"):
+                    c.commit()
+            finally:
+                if hasattr(c, "close"):
+                    c.close()

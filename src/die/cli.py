@@ -8,9 +8,49 @@ from typing import Optional
 
 import typer
 
+from die.debug import configure as configure_debug
+from die.debug import logger
+from die.debug import mask_dsn
+from die.debug import step
 from die.sample import init_sample, seed_sample
 
 app = typer.Typer(help="DIE (Decision Intelligence Engine) CLI")
+
+
+def _env_flag(name: str) -> bool:
+    v = os.environ.get(name, "").strip().lower()
+    return v in {"1", "true", "t", "yes", "y", "on"}
+
+
+@app.callback()
+def _global_options(
+    debug: bool = typer.Option(
+        False,
+        "--debug/--no-debug",
+        help="Enable verbose debug logs (or set DIE_DEBUG=1).",
+    ),
+    trace: bool = typer.Option(
+        False,
+        "--trace",
+        help="Print a Python stack trace at the start of each major step (or set DIE_TRACE=1).",
+    ),
+    sql_debug: bool = typer.Option(
+        False,
+        "--sql-debug",
+        help="Log full SQL statements as they execute (very verbose; or set DIE_SQL_DEBUG=1).",
+    ),
+) -> None:
+    """Global options applied to all commands."""
+
+    debug = debug or _env_flag("DIE_DEBUG")
+    trace = trace or _env_flag("DIE_TRACE")
+    sql_debug = sql_debug or _env_flag("DIE_SQL_DEBUG")
+
+    configure_debug(debug=debug, trace=trace, sql=sql_debug)
+    if debug:
+        logger.debug(
+            "Debug enabled (trace=%s, sql_debug=%s).", trace, sql_debug
+        )
 
 
 def _dsn(dsn: Optional[str]) -> str:
@@ -117,11 +157,39 @@ def normalize_all_cmd(
     from die.generate import generate_sql
     from die.apply import apply_migrations
 
-    schema_json = introspect_schema(dsn_val, source_schema)
-    profile_json = profile_schema(dsn_val, source_schema)
-    plan = build_plan(schema_json=schema_json, profile_json=profile_json)
-    paths = generate_sql(plan=plan, out_dir="out/migrations")
-    apply_migrations(dsn=dsn_val, paths=paths)
+    with step(
+        "introspect_schema",
+        dsn=mask_dsn(dsn_val),
+        source_schema=source_schema,
+    ):
+        schema_json = introspect_schema(dsn_val, source_schema)
+
+    with step(
+        "profile_schema",
+        dsn=mask_dsn(dsn_val),
+        source_schema=source_schema,
+    ):
+        profile_json = profile_schema(dsn_val, source_schema)
+
+    with step("build_plan"):
+        plan = build_plan(schema_json=schema_json, profile_json=profile_json)
+
+    logger.debug(
+        "Plan targets: %s",
+        [t.get("source_table") for t in plan.get("targets", [])],
+    )
+
+    with step("generate_sql", out_dir="out/migrations"):
+        paths = generate_sql(plan=plan, out_dir="out/migrations")
+
+    logger.debug("Generated migration files: %s", paths)
+
+    with step(
+        "apply_migrations",
+        dsn=mask_dsn(dsn_val),
+        migrations=len(paths),
+    ):
+        apply_migrations(dsn=dsn_val, paths=paths)
 
     typer.echo("Done. norm + bi created. Migrations at out/migrations")
 
